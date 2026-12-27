@@ -2,8 +2,11 @@
 
 import asyncio
 import datetime
+import hmac
 import json
+import math
 import os
+import re
 import sys
 import time
 import traceback
@@ -31,6 +34,10 @@ maxItemsInCache = int(os.environ.get("MAX_ITEMS_IN_CACHE", 10000))
 maxItemsIn422Cache = int(os.environ.get("MAX_ITEMS_IN_CACHE_422", 100000))
 debug = os.environ.get("DEBUG", "0").lower() == "1"
 cacheWebKey = os.environ.get("CACHE_WEB_KEY", "")
+# Total timeout in seconds for each request to an external API
+upstreamTimeout = 10
+# Cache time in seconds when part of the weather data is missing due to an upstream error
+fallbackCacheTime = 60
 
 cacheLock = asyncio.Lock()
 cache = {}
@@ -64,8 +71,15 @@ class bcolors(StrEnum):
     UNDERLINE = '\033[4m'
 
 
+def redact(text: str) -> str:
+    """
+    Remove the value of any API key found in a URL or query string.
+    """
+    return re.sub(r"(key=)[^&\s'\"]+", r"\1***", text, flags=re.IGNORECASE)
+
+
 def pstderr(*args, color: str = bcolors.ENDC):
-    print(f"[{datetime.datetime.now().strftime('%F %H:%M:%S')}] -{color}", *args, bcolors.ENDC, file=sys.stderr)
+    print(f"[{datetime.datetime.now().strftime('%F %H:%M:%S')}] -{color}", *(redact(str(a)) for a in args), bcolors.ENDC, file=sys.stderr)
 
 
 def printColor(*args, color: str = bcolors.ENDC):
@@ -134,9 +148,14 @@ async def requestFromMetAPI(lat: float, lon: float, apitype: MetAPIType, userAge
 async def requestFromLocationIQ(lat: float, lon: float, apiKey: str, session: aiohttp.ClientSession) -> Dict:
     if not apiKey:
         return {}
-    url = f"https://eu1.locationiq.com/v1/reverse.php?key={apiKey}&lat={lat}&lon={lon}&format=json"
-    async with session.get(url) as resp:
-        return await resp.json()
+    url = "https://eu1.locationiq.com/v1/reverse.php"
+    params = {"key": apiKey, "lat": str(lat), "lon": str(lon), "format": "json"}
+    try:
+        async with session.get(url, params=params) as resp:
+            return await resp.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        # The original exception may contain the URL, and with it the API key
+        raise RuntimeError(f"LocationIQ request failed: {type(e).__name__}") from None
 
 
 async def requestFromNveAvalanche(lat: float, lon: float, session: aiohttp.ClientSession) -> Dict:
@@ -281,19 +300,29 @@ async def getHolisticResponse(lat: float, lon: float, userAgent: str, locationIq
        If not, the lat, lon is used instead as the "locationName".
     """
 
-    nowcast_expire = 0
+    # Expire times of the weather data the response is based on
+    fallbackExpire = int(time.time()) + fallbackCacheTime
+    expireTimes = []
+
     nowcast = {}
     async with cache422Lock:
-        if (lat, lon, MetAPIType.NOWCAST) not in cache422:
-            try:
-                nowcast_expire, nowcast = await requestFromMetAPI(lat, lon, MetAPIType.NOWCAST, userAgent, session)
-            except aiohttp.ClientResponseError as e:
-                if e.status == 422:
-                    printColor(f"Received 422 nowcast response for {lat}, {lon} - adding location to cache422", color=bcolors.RED)
+        outsideNowcastArea = (lat, lon, MetAPIType.NOWCAST) in cache422
+    if not outsideNowcastArea:
+        # Do not hold the lock during the request, as that would block all other clients
+        try:
+            nowcast_expire, nowcast = await requestFromMetAPI(lat, lon, MetAPIType.NOWCAST, userAgent, session)
+            expireTimes.append(nowcast_expire or fallbackExpire)
+        except Exception as e:
+            # Do not raise the exception here, as we want to try the locationforecast api
+            if isinstance(e, aiohttp.ClientResponseError) and e.status == 422:
+                printColor(f"Received 422 nowcast response for {lat}, {lon} - adding location to cache422", color=bcolors.RED)
+                async with cache422Lock:
                     if len(cache422) >= maxItemsIn422Cache:
                         cache422.popitem()
                     cache422[(lat, lon, MetAPIType.NOWCAST)] = True
-                # Do not raise the exception here, as we want to try the locationforecast api
+            else:
+                printColor(f"Nowcast request failed: {type(e).__name__}: {e}", color=bcolors.RED)
+                expireTimes.append(fallbackExpire)
 
     # Start async requests in parallel
     nveAvalancheResp = asyncio.create_task(requestFromNveAvalanche(lat, lon, session))
@@ -301,14 +330,17 @@ async def getHolisticResponse(lat: float, lon: float, userAgent: str, locationIq
     locationIQResp = asyncio.create_task(requestFromLocationIQ(lat, lon, locationIqApiKey, session))
     locationForecastResp = asyncio.create_task(requestFromMetAPI(lat, lon, MetAPIType.LOCATIONFORECAST, userAgent, session))
 
-    locationForecast_expire = 0
     locationForecast = {}
     try:
         locationForecast_expire, locationForecast = await locationForecastResp
+        expireTimes.append(locationForecast_expire or fallbackExpire)
     except BaseException:
         if not nowcast:
             # We don't have any weather data at all, so re-raise
+            for task in (nveAvalancheResp, metAlertResp, locationIQResp):
+                task.cancel()
             raise
+        expireTimes.append(fallbackExpire)
         printColor(traceback.format_exc(), color=bcolors.BROWN)
 
     # Check for avalanche warnings first, then metalert warnings
@@ -336,7 +368,7 @@ async def getHolisticResponse(lat: float, lon: float, userAgent: str, locationIq
     resp = prepareResponse(lat, lon, nowcast, locationForecast, locationIQ, warningIcon)
 
     respBytes = json.dumps(resp).encode()
-    expireTimestamp = min(nowcast_expire, locationForecast_expire)
+    expireTimestamp = min(expireTimes)
 
     printColor(f"Caching response - cache will be valid for {int(expireTimestamp - time.time())} seconds", color=bcolors.YELLOW)
     async with cacheLock:
@@ -348,12 +380,21 @@ async def getHolisticResponse(lat: float, lon: float, userAgent: str, locationIq
 
 def parseRequest(qs: MultiMapping[str]) -> Tuple[float, float, str]:
     if 'lat' not in qs or 'lon' not in qs:
-        printColor(qs, color=bcolors.RED)
+        printColor(f"Missing lat or lon, received parameters: {list(qs.keys())}", color=bcolors.RED)
         raise web.HTTPBadRequest(reason="Error: expecting GET request with lat and lon parameters")
 
-    lat, lon = float(qs['lat']), float(qs['lon'])
+    try:
+        lat, lon = float(qs['lat']), float(qs['lon'])
+    except ValueError:
+        raise web.HTTPBadRequest(reason="Error: lat and lon must be numbers")
+    if not math.isfinite(lat) or not math.isfinite(lon):
+        raise web.HTTPBadRequest(reason="Error: lat and lon must be numbers")
     if lat < -90 or lat > 90 or lon < -180 or lon > 180:
         raise web.HTTPBadRequest(reason="Error: lat and lon must be between -90 and 90 and -180 and 180 respectively")
+
+    # Same precision as in the requests to the Met API, so that the cache can't be
+    # bypassed by varying the remaining decimals. Adding 0.0 turns -0.0 into 0.0.
+    lat, lon = round(lat, 4) + 0.0, round(lon, 4) + 0.0
 
     locationIqKey = qs.get("locationIqApiKey", "")
 
@@ -362,7 +403,7 @@ def parseRequest(qs: MultiMapping[str]) -> Tuple[float, float, str]:
 
 async def handleCacheInfoRequest(request: web.Request) -> web.Response:
     reqCacheWebKey = request.query.get("cacheWebKey", "")
-    if cacheWebKey == "" or reqCacheWebKey != cacheWebKey:
+    if cacheWebKey == "" or not hmac.compare_digest(reqCacheWebKey.encode(), cacheWebKey.encode()):
         raise web.HTTPBadRequest()
 
     try:
@@ -416,7 +457,7 @@ async def handleRequest(request: web.Request) -> web.Response:
 
 
 async def onStartup(app):
-    app['client_session'] = aiohttp.ClientSession()
+    app['client_session'] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=upstreamTimeout))
     app['cleanup_task'] = asyncio.create_task(cleanupCacheTask())
 
 
