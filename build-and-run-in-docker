@@ -1,11 +1,30 @@
 #!/bin/bash
-set -eu
+set -euo pipefail
 
-detach=""
-if [ "${1:-}" == "detach" ]; then
-	detach="--detach"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Read the optional settings.env. Variables that are already set in the environment
+# take precedence over the ones in the file.
+if [ -f "$script_dir/settings.env" ]; then
+    environment="$(export -p)"
+    . "$script_dir/settings.env"
+    eval "$environment"
 fi
 
+detach=""
+if [ "${1:-}" = "detach" ] || [ "${DETACH:-}" = "true" ]; then
+    detach="--detach"
+fi
+
+# Remove the container when it stops, unless a restart policy is set
+RESTART_POLICY=${RESTART_POLICY:-}
+lifecycle="--rm"
+if [ -n "${RESTART_POLICY}" ]; then
+    lifecycle="--restart=${RESTART_POLICY}"
+fi
+
+# Set to 127.0.0.1 if a reverse proxy runs on the same host. Default is all addresses.
+HOST_BIND_ADDR=${HOST_BIND_ADDR:-}
 HOST_BIND_PORT=8080
 CONTAINER_BIND_PORT=8080
 # NOTE: To avoid getting blocked by the API, use a valid user agent!
@@ -16,15 +35,16 @@ PROXY_USER_AGENT=${PROXY_USER_AGENT:-https://github.com/cyberang3l/met.api.no-pr
 DEBUG=${DEBUG:-0}
 CACHE_WEB_KEY=${CACHE_WEB_KEY:-}
 
-docker stop met-proxy 2>/dev/null >/dev/null || true
-docker build --target prog_runtime \
-	--tag met-proxy .
+docker stop met-proxy >/dev/null 2>&1 || true
+# A container started with a restart policy is not removed when it stops
+docker rm met-proxy >/dev/null 2>&1 || true
+docker build --target prog_runtime --tag met-proxy "$script_dir"
 docker run --name met-proxy \
-	${detach} \
-	--rm \
-	--publish "${HOST_BIND_PORT}:${CONTAINER_BIND_PORT}/tcp" \
-	--env BIND_PORT="${CONTAINER_BIND_PORT}" \
-	--env PROXY_USER_AGENT="${PROXY_USER_AGENT}" \
-	--env CACHE_WEB_KEY="${CACHE_WEB_KEY}" \
-	--env DEBUG="${DEBUG}" \
-	met-proxy
+    ${detach} \
+    "${lifecycle}" \
+    --publish "${HOST_BIND_ADDR:+${HOST_BIND_ADDR}:}${HOST_BIND_PORT}:${CONTAINER_BIND_PORT}/tcp" \
+    --env BIND_PORT="${CONTAINER_BIND_PORT}" \
+    --env PROXY_USER_AGENT="${PROXY_USER_AGENT}" \
+    --env CACHE_WEB_KEY="${CACHE_WEB_KEY}" \
+    --env DEBUG="${DEBUG}" \
+    met-proxy

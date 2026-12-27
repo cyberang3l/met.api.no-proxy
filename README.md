@@ -17,6 +17,21 @@ contains your e-mail too. This is required by the api.met.no terms of service.
 $ PROXY_USER_AGENT="app-identifier your@email.com" ./build-and-run-in-docker
 ```
 
+The settings can also be stored in a file. Copy `settings.env.example` to `settings.env`
+and adjust the values. All the settings are described in the example file. Variables set on
+the command line take precedence over the file.
+
+```bash
+$ cp settings.env.example settings.env
+$ ./build-and-run-in-docker
+```
+
+The container runs in the foreground and is removed when it stops. Set `DETACH=true` to run
+it in the background, and `RESTART_POLICY=always` to have docker restart it automatically.
+
+If a reverse proxy runs on the same host, set `HOST_BIND_ADDR=127.0.0.1` so that the proxy
+can't be reached directly.
+
 Once the server is up and running you can use curl and jq to try it out by querying
 the proxy for a latitude and longtitude:
 
