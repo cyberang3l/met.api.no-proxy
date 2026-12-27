@@ -1,0 +1,7 @@
+# Settings contain secrets and are passed as environment variables instead
+settings.env*
+.env
+.git
+.gitignore
+__pycache__
+logfile
